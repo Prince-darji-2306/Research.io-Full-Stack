@@ -7,7 +7,7 @@
 #   • HOME must be set to /home/user for writable space
 # ─────────────────────────────────────────────────────────────────────────────
 
-FROM python:3.10.11-slim
+FROM python:3.10-slim
 
 # ── System dependencies ───────────────────────────────────────────────────────
 # libgomp1  → required by sentence-transformers / scikit-learn (OpenMP)

@@ -16,9 +16,9 @@ class Settings(BaseSettings):
 
     HF_TOKEN: str
 
-    CHAT_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
-    SEARCH_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
-    OPTIMIZER_MODEL: str = "meta-llama/llama-3.1-8b-instant"
+    CHAT_MODEL: str = "openai/gpt-oss-20b"
+    SEARCH_MODEL: str = "openai/gpt-oss-20b"
+    OPTIMIZER_MODEL: str = "openai/gpt-oss-20b"
     EMBED_MODEL: str = "BAAI/bge-base-en-v1.5"
     RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 

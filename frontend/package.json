@@ -9,24 +9,24 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "axios": "^1.7.7",
+    "clsx": "^2.1.1",
+    "framer-motion": "^11.11.9",
+    "lucide-react": "^0.460.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.26.2",
-    "framer-motion": "^11.11.9",
-    "zustand": "^5.0.1",
-    "react-pdf": "^9.1.1",
     "react-markdown": "^9.0.1",
-    "remark-math": "^6.0.0",
+    "react-pdf": "^9.1.1",
+    "react-router-dom": "^7.18.4",
     "rehype-katex": "^7.0.1",
-    "lucide-react": "^0.460.0",
-    "clsx": "^2.1.1",
-    "axios": "^1.7.7"
+    "remark-math": "^6.0.0",
+    "zustand": "^5.0.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.2",
-    "vite": "^5.4.10",
-    "tailwindcss": "^3.4.14",
     "autoprefixer": "^10.4.20",
-    "postcss": "^8.4.47"
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.14",
+    "vite": "^8.3.1"
   }
 }
