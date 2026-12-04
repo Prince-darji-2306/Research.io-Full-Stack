@@ -1,105 +1,69 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback, useMemo, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import { Send, User, Bot, AlertCircle, BookOpen } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import { Send, User, Bot, AlertCircle, BookOpen, Search, FileSearch, Brain } from 'lucide-react'
 import { useAppStore } from '../store/appStore'
 import clsx from 'clsx'
 import { readSSE } from '../utils/sse'
 import { API_BASE_URL } from '../utils/api'
 
-/* ── Processing Steps ──────────────────────────────────────────────── */
-function ProcessingSteps({ steps }) {
-  if (!steps || steps.length === 0) return null
+// Stable plugin references to prevent pipeline re-initialization on re-renders
+const remarkPlugins = [remarkGfm, remarkMath]
+const rehypePlugins = [[rehypeKatex, { throwOnError: false }]]
+
+/**
+ * Preprocesses LaTeX math delimiters in LLM output:
+ * - Converts \[ ... \] to $$ ... $$ (display math)
+ * - Converts \( ... \) to $ ... $ (inline math)
+ * Preserves code blocks and inline code spans untouched.
+ */
+function preprocessLaTeX(content) {
+  if (!content) return ''
+  const parts = content.split(/(```[\s\S]*?```|`[^`\n]*`)/g)
+  return parts
+    .map((part, index) => {
+      if (index % 2 === 1) return part // Inside code block or code span
+      return part
+        .replace(/\\\[([\s\S]*?)\\\]/g, (_, eq) => `\n$$\n${eq.trim()}\n$$\n`)
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_, eq) => `$${eq.trim()}$`)
+    })
+    .join('')
+}
+
+/* ── Subtle Streaming Status (replaces Thinking) ────────────────────── */
+function StreamingStatus({ status }) {
   return (
-    <div className="flex flex-col gap-1.5 mb-3">
-      {steps.map((step, i) => (
-        <div key={i} className="flex items-center gap-2 text-[11px] font-mono">
-          <div className={`w-4 h-4 rounded-md flex items-center justify-center flex-shrink-0 transition-all duration-300 ${step.done ? 'opacity-100' : step.active ? 'opacity-100' : 'opacity-30'}`}
-            style={{
-              background: step.done
-                ? 'linear-gradient(145deg, #c6f6d5, #9ae6b4)'
-                : 'var(--bg-skeuo)',
-              boxShadow: step.active && !step.done
-                ? '0 0 8px rgba(245,166,35,0.4), inset 1px 1px 2px var(--shadow-dark)'
-                : 'inset 1px 1px 2px var(--shadow-dark)',
-            }}
-          >
-            {step.done ? (
-              <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="#166534" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            ) : step.icon}
-          </div>
-          <span className={`font-semibold transition-colors duration-300 ${
-            step.done ? 'text-green-500' : step.active ? 'text-amber-brand' : 'text-ink/30 dark:text-cream/30'
-          }`}>
-            {step.label}
-          </span>
-          {step.active && !step.done && (
-            <motion.div
-              animate={{ rotate: 360 }}
-              transition={{ repeat: Infinity, duration: 1, ease: 'linear' }}
-              className="w-3 h-3 border-2 border-amber-brand border-t-transparent rounded-full ml-1"
-            />
-          )}
-        </div>
-      ))}
+    <div className="flex items-center gap-2 py-1">
+      <span className="w-1.5 h-1.5 rounded-full bg-ink/35 dark:bg-cream/35 animate-pulse" />
+      <span className="text-xs font-medium text-ink/45 dark:text-cream/45 animate-pulse">
+        {status || 'Parallel query started...'}
+      </span>
     </div>
   )
 }
 
-/* ── Thinking Animation ─────────────────────────────────────────────── */
-function ThinkingDots() {
+/* ── Markdown + Math Renderer ───────────────────────────────────────── */
+const MemoizedMarkdown = memo(function MemoizedMarkdown({ content }) {
+  const processed = useMemo(() => preprocessLaTeX(content), [content])
   return (
-    <div className="flex items-center gap-1.5 py-1">
-      <span className="text-sm font-medium text-amber-brand">Thinking</span>
-      <div className="flex gap-1">
-        {[0, 1, 2].map(i => (
-          <motion.span
-            key={i}
-            className="w-1.5 h-1.5 rounded-full bg-amber-brand"
-            animate={{ y: [0, -5, 0] }}
-            transition={{ duration: 0.6, repeat: Infinity, delay: i * 0.15 }}
-          />
-        ))}
-      </div>
-    </div>
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+    >
+      {processed}
+    </ReactMarkdown>
   )
-}
+})
 
-/* ── Markdown Renderer ──────────────────────────────────────────────── */
-function MdContent({ content, isStreaming }) {
+function MdContent({ content, statusText, isStreaming }) {
   const hasContent = content && content.trim().length > 0
   return (
     <div className="prose prose-sm dark:prose-invert max-w-none text-ink dark:text-cream">
-      {!hasContent && isStreaming && <ThinkingDots />}
-      {hasContent && (
-        <ReactMarkdown
-          remarkPlugins={[remarkMath]}
-          rehypePlugins={[rehypeKatex]}
-          components={{
-            p: ({ children }) => <p className="mb-3 last:mb-0 leading-relaxed">{children}</p>,
-            code: ({ inline, children }) =>
-              inline
-                ? <code className="px-1.5 py-0.5 rounded text-[0.85em] font-mono" style={{ background: 'rgba(245,166,35,0.12)', border: '1px solid rgba(245,166,35,0.2)' }}>{children}</code>
-                : <pre className="rounded-xl p-4 my-3 overflow-x-auto text-[0.85em]" style={{ background: 'rgba(0,0,0,0.06)' }}><code>{children}</code></pre>,
-            ul: ({ children }) => <ul className="list-disc pl-5 space-y-1.5 my-2">{children}</ul>,
-            ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1.5 my-2">{children}</ol>,
-            li: ({ children }) => <li className="mb-0.5">{children}</li>,
-            strong: ({ children }) => <strong className="font-bold">{children}</strong>,
-            h1: ({ children }) => <h1 className="font-bold text-base mt-4 mb-2">{children}</h1>,
-            h2: ({ children }) => <h2 className="font-bold text-sm mt-3 mb-2">{children}</h2>,
-            h3: ({ children }) => <h3 className="font-semibold text-sm mt-2.5 mb-1.5">{children}</h3>,
-            blockquote: ({ children }) => (
-              <blockquote className="border-l-2 border-amber-brand pl-3 opacity-75 my-2">{children}</blockquote>
-            ),
-          }}
-        >
-          {content}
-        </ReactMarkdown>
-      )}
+      {!hasContent && isStreaming && <StreamingStatus status={statusText} />}
+      {hasContent && <MemoizedMarkdown content={content} />}
       {hasContent && isStreaming && (
         <span className="inline-block w-1.5 h-4 bg-amber-brand ml-0.5 rounded-sm animate-pulse" style={{ verticalAlign: 'text-bottom' }} />
       )}
@@ -107,10 +71,11 @@ function MdContent({ content, isStreaming }) {
   )
 }
 
-/* ── Source Chunks strip ────────────────────────────────────────────── */
+/* ── Source Chunks Strip ────────────────────────────────────────────── */
 function SourcesStrip({ chunks }) {
   const [open, setOpen] = useState(false)
   if (!chunks?.length) return null
+
   return (
     <div className="mt-2.5 border-t border-ink/10 dark:border-cream/10 pt-2">
       <button
@@ -120,6 +85,7 @@ function SourcesStrip({ chunks }) {
         <BookOpen size={10} />
         {open ? 'Hide' : 'Show'} {chunks.length} source{chunks.length > 1 ? 's' : ''}
       </button>
+
       <AnimatePresence>
         {open && (
           <motion.div
@@ -200,8 +166,7 @@ function MessageBubble({ msg }) {
           <p className="text-sm leading-relaxed font-medium text-ink">{msg.content}</p>
         ) : (
           <>
-            {msg.processingSteps && <ProcessingSteps steps={msg.processingSteps} />}
-            <MdContent content={msg.content || ' '} isStreaming={msg.isStreaming} />
+            <MdContent content={msg.content || ''} statusText={msg.statusText} isStreaming={msg.isStreaming} />
             {!msg.isStreaming && msg.chunks?.length > 0 && (
               <SourcesStrip chunks={msg.chunks} />
             )}
@@ -243,11 +208,11 @@ export default function ChatPanel({ sessionId, titleAccessory }) {
     rafRef.current = null
   }, [updateLastMessage])
 
-  const updateMessageSteps = useCallback((steps) => {
+  const updateStatusText = useCallback((statusText) => {
     const msgs = [...useAppStore.getState().chatMessages]
     const lastIdx = msgs.length - 1
     if (lastIdx >= 0 && msgs[lastIdx].role === 'assistant') {
-      msgs[lastIdx] = { ...msgs[lastIdx], processingSteps: [...steps] }
+      msgs[lastIdx] = { ...msgs[lastIdx], statusText }
       useAppStore.setState({ chatMessages: msgs })
     }
   }, [])
@@ -267,13 +232,7 @@ export default function ChatPanel({ sessionId, titleAccessory }) {
     }
 
     addChatMessage({ role: 'user', content: query })
-
-    const steps = [
-      { label: 'Optimizing query', icon: <Search size={7} className="text-amber-brand" />, active: true, done: false },
-      { label: 'Retrieving chunks', icon: <FileSearch size={7} className="text-amber-brand" />, active: false, done: false },
-      { label: 'Generating answer', icon: <Brain size={7} className="text-amber-brand" />, active: false, done: false },
-    ]
-    addChatMessage({ role: 'assistant', content: '', isStreaming: true, chunks: [], processingSteps: [...steps] })
+    addChatMessage({ role: 'assistant', content: '', isStreaming: true, chunks: [], statusText: 'Parallel query started...' })
 
     try {
       const response = await fetch(`${API_BASE_URL}/chat/stream`, {
@@ -290,21 +249,16 @@ export default function ChatPanel({ sessionId, titleAccessory }) {
       abortRef.current = response
 
       for await (const event of readSSE(response)) {
-        if (event.type === 'optimized_query') {
-          steps[0].done = true
-          steps[1].active = true
-          updateMessageSteps(steps)
-        } else if (event.type === 'start') {
-          steps[1].done = true
-          steps[2].active = true
-          updateMessageSteps(steps)
+        if (event.type === 'parallel_start') {
+          updateStatusText('Parallel query started...')
+        } else if (event.type === 'tool_call') {
+          updateStatusText('Retrieving chunks...')
         } else if (event.type === 'token') {
           pendingTokens.current += event.content
           if (!rafRef.current) {
             rafRef.current = requestAnimationFrame(flushTokens)
           }
         } else if (event.type === 'done') {
-          steps[2].done = true
           // Flush any remaining tokens
           if (rafRef.current) cancelAnimationFrame(rafRef.current)
           flushTokens()
@@ -313,16 +267,19 @@ export default function ChatPanel({ sessionId, titleAccessory }) {
             useAppStore.getState().chatMessages.slice(-1)[0]?.content
           )
 
-          // Attach chunks and remove processing steps
+          // Attach chunks and clear status text
           const lastIdx = useAppStore.getState().chatMessages.length - 1
           const msgs = [...useAppStore.getState().chatMessages]
-          msgs[lastIdx] = { ...msgs[lastIdx], isStreaming: false, chunks: event.chunks || [], processingSteps: null }
+          msgs[lastIdx] = {
+            ...msgs[lastIdx],
+            isStreaming: false,
+            chunks: event.chunks || [],
+            statusText: null,
+          }
           useAppStore.setState({ chatMessages: msgs })
 
-          // Set chunks for PDF highlighting
-          if (event.chunks?.length) {
-            setChatChunks(event.chunks)
-          }
+          // Set chunks for PDF highlighting (or clear if direct reply used none)
+          setChatChunks(event.chunks || [])
         } else if (event.type === 'error') {
           throw new Error(event.message)
         }

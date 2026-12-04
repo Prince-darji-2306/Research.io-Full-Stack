@@ -35,14 +35,22 @@ export default function Workspace() {
   const [showSources, setShowSources] = useState(!isMobile)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [focusPage, setFocusPage] = useState(1)
-  const [chunkPages, setChunkPages] = useState([])
   const fileInputRef = useRef(null)
 
-  // Compute chunk pages from chat chunks (sync with PdfHighlightPanel logic)
+  // Compute 1-based chunk pages from chat chunks (sync with PdfHighlightPanel logic)
   const computedChunkPages = useMemo(() => {
-    const pages = [...new Set(chatChunks.map(c => c.page).filter(p => p > 0))]
+    const pages = [...new Set(chatChunks.map(c => Number(c.page)).filter(p => p >= 1))]
     return pages.sort((a, b) => a - b)
   }, [chatChunks])
+
+  // Reset focusPage to the first matched page whenever new chunks arrive
+  useEffect(() => {
+    if (computedChunkPages.length > 0) {
+      setFocusPage(computedChunkPages[0])
+    } else {
+      setFocusPage(1)
+    }
+  }, [computedChunkPages])
 
   useEffect(() => {
     if (!sessionId) {
@@ -157,7 +165,7 @@ export default function Workspace() {
 
   /* ── Main Layout ─────────────────────────────────────────────────── */
   return (
-    <div className={`fixed inset-x-0 bottom-0 top-[72px] sm:top-[88px] lg:static lg:h-[calc(100dvh-85px)] flex flex-col px-2 pt-2 pb-5 gap-4 overflow-hidden ${isFullscreen ? 'z-[100]' : 'z-10'}`}>
+    <div className="fixed inset-x-0 bottom-0 top-[72px] sm:top-[88px] lg:static lg:h-[calc(100dvh-85px)] flex flex-col px-2 pt-2 pb-5 gap-4 overflow-hidden">
       {/* Main split view */}
       <div className="flex-1 flex gap-3 p-1.5 min-h-0 overflow-visible relative">
 

@@ -20,22 +20,37 @@ function useMediaQuery(query) {
 
 pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`
 
+const EMPTY_CHUNKS = []
+
+function normalizeForMatch(text) {
+  return text
+    .replace(/\u00ad/g, '')
+    .replace(/([a-z0-9])-\s+([a-z0-9])/gi, '$1$2')
+    .replace(/ﬁ/g, 'fi')
+    .replace(/ﬂ/g, 'fl')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
 /**
- * Fuzzy-ish text matching: normalize whitespace and check if chunk text
- * contains a substring of at least 15 chars from the PDF text token.
+ * Fuzzy-ish text matching scoped to the current page's chunks:
+ * normalizes whitespace, ligatures, and hyphenated line breaks before matching.
  */
 function isHighlighted(str, chunkTexts) {
   if (!str || !chunkTexts.length) return false
-  const normalised = str.replace(/\s+/g, ' ').trim().toLowerCase()
+  const normalised = normalizeForMatch(str)
+  if (normalised.length < 8) return false
+
   for (const ct of chunkTexts) {
-    const normChunk = ct.replace(/\s+/g, ' ').trim().toLowerCase()
-    // Check both directions — PDF token in chunk, or chunk words in token
-    if (normChunk.length > 10 && normalised.length > 6) {
-      // sliding window: check if any 15-char window of normChunk appears in normalised
-      const win = Math.min(25, Math.floor(normalised.length * 0.6))
-      for (let i = 0; i <= normChunk.length - win; i += 8) {
-        const slice = normChunk.slice(i, i + win)
-        if (slice.length >= 12 && normalised.includes(slice)) return true
+    const normChunk = normalizeForMatch(ct)
+    if (!normChunk) continue
+    if (normChunk.includes(normalised)) return true
+    if (normalised.length >= 16) {
+      const win = Math.min(24, Math.floor(normalised.length * 0.6))
+      for (let i = 0; i <= normalised.length - win; i += 4) {
+        const slice = normalised.slice(i, i + win)
+        if (slice.length >= 10 && normChunk.includes(slice)) return true
       }
     }
   }
@@ -95,22 +110,45 @@ export default function PdfHighlightPanel({
   const fp = focusPage !== undefined ? focusPage : internalFocusPage
   const setFp = setFocusPage || setInternalFocusPage
 
-  useEffect(() => {
-    if (fp && !loading) {
-      const el = document.getElementById(`pdf-page-${fp}`)
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  // Group chunk texts by 1-based page number so each page only highlights its own chunks
+  const chunksByPage = useMemo(() => {
+    const map = new Map()
+    for (const c of chunks) {
+      const pg = Number(c.page)
+      if (pg >= 1 && c.text) {
+        if (!map.has(pg)) map.set(pg, [])
+        map.get(pg).push(c.text)
+      }
     }
-  }, [fp, loading])
-
-  const pdfUrl = `${API_BASE_URL}/papers/${paperId}/pdf`
-
-  // Extract unique pages from chunks, sorted
-  const chunkPages = useMemo(() => {
-    const pages = [...new Set(chunks.map(c => c.page).filter(p => p > 0))]
-    return pages.sort((a, b) => a - b)
+    return map
   }, [chunks])
 
-  const chunkTexts = useMemo(() => chunks.map(c => c.text), [chunks])
+  // Extract unique 1-based pages from chunks, sorted
+  const chunkPages = useMemo(() => {
+    if (externalChunkPages?.length) return externalChunkPages
+    return [...chunksByPage.keys()].sort((a, b) => a - b)
+  }, [externalChunkPages, chunksByPage])
+
+  // Keep standalone focusPage synced when new chunks arrive
+  useEffect(() => {
+    if (focusPage === undefined) {
+      setInternalFocusPage(chunkPages.length ? chunkPages[0] : 1)
+    }
+  }, [chunkPages, focusPage])
+
+  useEffect(() => {
+    if (!fp || loading) return
+    const timer = setTimeout(() => {
+      const pageEl = document.getElementById(`pdf-page-${fp}`)
+      if (pageEl) {
+        const markEl = pageEl.querySelector('.pdf-highlight-span')
+        ;(markEl || pageEl).scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [fp, loading, chunks])
+
+  const pdfUrl = `${API_BASE_URL}/papers/${paperId}/pdf`
 
   // forceFullContent → all pages; isFullscreen → all pages; else: relevant ±1
   const pagesToRender = useMemo(() => {
@@ -227,7 +265,7 @@ export default function PdfHighlightPanel({
                   paperId={paperId}
                   pageNum={pageNum}
                   scale={scale}
-                  chunkTexts={chunkTexts}
+                  chunkTexts={chunksByPage.get(pageNum) || EMPTY_CHUNKS}
                   containerRef={null}
                 />
               </div>
@@ -245,13 +283,13 @@ export default function PdfHighlightPanel({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[200] flex items-center justify-center p-3 sm:p-6"
+          className="fixed inset-0 z-[200] flex items-center justify-center p-6"
           style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(6px)' }}
         >
           <motion.div
             initial={{ scale: 0.95 }}
             animate={{ scale: 1 }}
-            className="w-full max-w-4xl h-[92vh] sm:h-[90vh] highlight-panel relative rounded-2xl sm:rounded-3xl"
+            className="w-full max-w-4xl h-[90vh] highlight-panel relative rounded-3xl"
           >
             {panel}
             <button

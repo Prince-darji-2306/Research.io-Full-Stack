@@ -1,7 +1,7 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Search, Sparkles, Swords } from 'lucide-react'
+import { Search, Sparkles } from 'lucide-react'
 import { api, API_BASE_URL } from '../utils/api'
 import { readSSE } from '../utils/sse'
 import { useAppStore } from '../store/appStore'
@@ -28,12 +28,6 @@ export default function SearchPage() {
   // Reactive arena slots
   const arenaPaperA = useAppStore(s => s.arenaPaperA)
   const arenaPaperB = useAppStore(s => s.arenaPaperB)
-
-  useEffect(() => {
-    if (!sessionId) {
-      api.post('/papers/session', {}).then(r => setSessionId(r.data.session_id))
-    }
-  }, [])
 
   const startSearch = async () => {
     const query = searchQuery.trim()
@@ -244,41 +238,6 @@ export default function SearchPage() {
             )}
           </div>
         </motion.div>
-
-        {/* Arena Queue Status */}
-        <AnimatePresence>
-          {(arenaPaperA || arenaPaperB) && (
-            <motion.div
-              initial={{ opacity: 0, y: -6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              className="mb-5 flex items-center gap-2 px-4 py-2.5 rounded-2xl"
-              style={{
-                background: 'rgba(124,58,237,0.06)',
-                boxShadow: 'inset 2px 2px 4px rgba(124,58,237,0.06)',
-              }}
-            >
-              <Swords size={13} className="text-violet-light flex-shrink-0" />
-              <span className="text-[11px] font-mono font-bold text-violet-light uppercase tracking-wider">Arena Queue</span>
-              <div className="flex items-center gap-2 ml-2">
-                {arenaPaperA && (
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold"
-                    style={{ background: 'rgba(245,166,35,0.15)', color: '#f5a623' }}
-                  >
-                    A: {arenaPaperA.title?.slice(0, 28)}{arenaPaperA.title?.length > 28 ? '…' : ''}
-                  </span>
-                )}
-                {arenaPaperB && (
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold"
-                    style={{ background: 'rgba(139,92,246,0.15)', color: '#8b5cf6' }}
-                  >
-                    B: {arenaPaperB.title?.slice(0, 28)}{arenaPaperB.title?.length > 28 ? '…' : ''}
-                  </span>
-                )}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
 
         {/* Error */}
         {searchError && (

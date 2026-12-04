@@ -444,3 +444,62 @@ body::before {
   color: inherit;
   opacity: 0.75;
 }
+
+/* ── Prose Tables ──────────────────────────────────────────────────── */
+.prose table {
+  width: 100%;
+  margin: 1em 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.85rem;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  box-shadow: inset 1px 1px 2px var(--shadow-dark);
+}
+.dark .prose table {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+.prose thead {
+  background: rgba(245, 166, 35, 0.12);
+}
+.dark .prose thead {
+  background: rgba(245, 166, 35, 0.18);
+}
+.prose th {
+  padding: 0.6em 0.85em;
+  font-weight: 700;
+  text-align: left;
+  border-bottom: 2px solid rgba(245, 166, 35, 0.35);
+  color: inherit;
+  white-space: nowrap;
+}
+.prose td {
+  padding: 0.55em 0.85em;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  color: inherit;
+  vertical-align: middle;
+}
+.dark .prose td {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+.prose tbody tr:last-child td {
+  border-bottom: none;
+}
+.prose tbody tr:hover {
+  background: rgba(245, 166, 35, 0.04);
+}
+.dark .prose tbody tr:hover {
+  background: rgba(245, 166, 35, 0.07);
+}
+
+/* ── KaTeX Math Display Styling ────────────────────────────────────── */
+.prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.5em 0;
+  margin: 0.75em 0 !important;
+}
+.prose .katex {
+  font-size: 1.05em;
+}

@@ -15,12 +15,21 @@ export default defineConfig({
     chunkSizeWarningLimit: 800,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
-          'framer': ['framer-motion'],
-          'pdf': ['react-pdf'],
-          'markdown': ['react-markdown', 'remark-math', 'rehype-katex'],
-          'ui': ['lucide-react', 'clsx', 'zustand'],
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('react/') || id.includes('react-dom/') || id.includes('react-router-dom/')) {
+              return 'react-vendor'
+            }
+            if (id.includes('katex') || id.includes('remark') || id.includes('rehype') || id.includes('micromark') || id.includes('mdast') || id.includes('unist')) {
+              return 'markdown-math'
+            }
+            if (id.includes('framer-motion')) {
+              return 'framer'
+            }
+            if (id.includes('react-pdf') || id.includes('pdfjs-dist')) {
+              return 'pdf'
+            }
+          }
         },
       },
     },
