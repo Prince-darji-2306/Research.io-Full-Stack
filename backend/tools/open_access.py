@@ -1,35 +1,70 @@
+import re
+import time
 import requests
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.tools import tool
 
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Research.io/1.0)"}
+
 
 def _get_semantic_scholar(query: str) -> list[dict]:
-    try:
-        params = {
-            "query": query,
-            "limit": 8,
-            "fields": "title,openAccessPdf",
-        }
-        r = requests.get(
-            "https://api.semanticscholar.org/graph/v1/paper/search",
-            params=params, timeout=15,
-        )
-        r.raise_for_status()
-        papers = []
-        for p in r.json().get("data", []):
-            pdf = p.get("openAccessPdf")
-            if pdf and pdf.get("url"):
-                papers.append({"title": p["title"], "pdf_link": pdf["url"]})
-        return papers
-    except Exception:
-        return []
+    params = {
+        "query": query,
+        "limit": 8,
+        "fields": "title,openAccessPdf",
+    }
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                "https://api.semanticscholar.org/graph/v1/paper/search",
+                params=params,
+                headers=HEADERS,
+                timeout=15,
+            )
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(1.0)
+                continue
+            r.raise_for_status()
+            papers = []
+            for p in r.json().get("data", []):
+                pdf = p.get("openAccessPdf")
+                if pdf and pdf.get("url"):
+                    papers.append({"title": p["title"], "pdf_link": pdf["url"]})
+            return papers
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            return []
+    return []
+
+
+def _build_arxiv_query(query: str) -> str:
+    """Build an arXiv search_query favoring exact title matches plus AND-ed terms."""
+    words = re.findall(r"[A-Za-z0-9\-]+", query)
+    if len(words) <= 1:
+        return f"all:{query}"
+    and_terms = " AND ".join(f"all:{w}" for w in words[:6])
+    clean_phrase = " ".join(words)
+    return f'ti:"{clean_phrase}" OR ({and_terms})'
 
 
 def _get_arxiv(query: str) -> list[dict]:
     try:
-        params = {"search_query": f"all:{query}", "start": 0, "max_results": 8}
-        r = requests.get("http://export.arxiv.org/api/query", params=params, timeout=15)
+        params = {
+            "search_query": _build_arxiv_query(query),
+            "start": 0,
+            "max_results": 8,
+            "sortBy": "relevance",
+            "sortOrder": "descending",
+        }
+        r = requests.get(
+            "https://export.arxiv.org/api/query",
+            params=params,
+            headers=HEADERS,
+            timeout=15,
+        )
         r.raise_for_status()
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         root = ET.fromstring(r.text)
@@ -55,20 +90,29 @@ def _get_arxiv(query: str) -> list[dict]:
 def _get_springer(query: str) -> list[dict]:
     try:
         url = f"https://link.springer.com/search?query={requests.utils.quote(query)}&openAccess=true"
-        headers = {"User-Agent": "Mozilla/5.0"}
-        r = requests.get(url, headers=headers, timeout=15)
+        r = requests.get(url, headers=HEADERS, timeout=15)
         r.raise_for_status()
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(r.text, "html.parser")
+        cards = (
+            soup.select("h3.app-card-open__heading a")
+            or soup.select("h2.c-card__title a")
+            or soup.select("a[href*='/article/']")
+        )
         papers = []
-        for card in soup.select("h2.c-card__title a")[:8]:
+        seen_hrefs = set()
+        for card in cards:
             title = card.get_text(strip=True)
             href = card.get("href", "")
-            if href:
-                pdf_link = f"https://link.springer.com{href}" if href.startswith("/") else href
-                # Convert article URL to PDF
+            if not title or not href or href in seen_hrefs:
+                continue
+            seen_hrefs.add(href)
+            pdf_link = f"https://link.springer.com{href}" if href.startswith("/") else href
+            if "/article/" in pdf_link:
                 pdf_link = pdf_link.replace("/article/", "/content/pdf/").rstrip("/") + ".pdf"
-                papers.append({"title": title, "pdf_link": pdf_link})
+            papers.append({"title": title, "pdf_link": pdf_link})
+            if len(papers) >= 8:
+                break
         return papers
     except Exception:
         return []

@@ -5,7 +5,7 @@ pydantic-settings==2.13.1
 asyncpg==0.31.0
 qdrant-client==1.16.2
 langchain==0.3.27
-langchain-groq==0.3.7
+langchain-groq==0.3.8
 langchain-community==0.3.29
 langchain-core==0.3.79
 langchain-text-splitters==0.3.10
