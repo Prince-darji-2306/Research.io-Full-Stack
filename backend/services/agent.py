@@ -1,201 +1,305 @@
 """
-Custom tool-calling agent loop — yields events as dicts (no WebSocket).
-Caller wraps these into SSE format.
+Paper search pipeline.
+
+Search tools run directly (no LLM tool-calling), then the LLM selects the five
+most relevant papers through JSON-mode structured output. Events stay dicts so
+the caller can wrap them as SSE without changes.
 """
-import json
+import asyncio
+import logging
 from collections.abc import AsyncGenerator
-from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage, AIMessage
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import BaseModel, ConfigDict, Field
+
 from services.llm import get_search_llm
 from tools.google_scraper import google_scraper
 from tools.open_access import open_access_scraper
 from tools.web_scraper import web_scraper
-from tools.similarity import select_relevant_papers
 
-from langchain_core.tools import tool
+logger = logging.getLogger(__name__)
 
-@tool
-def final_response(recommended: dict, others: list[dict]):
-    """Call this tool to provide the final search results to the user. 
-    recommended: {"title": "...", "pdf_link": "..."}
-    others: [{"title": "...", "pdf_link": "..."}, ...]
-    """
-    return json.dumps({"recommended": recommended, "others": others})
-
-TOOLS = [google_scraper, open_access_scraper, web_scraper, select_relevant_papers, final_response]
-TOOL_MAP = {t.name: t for t in TOOLS}
+MAX_RESULTS = 5
+MIN_GOOD_OPEN_ACCESS = 3
 
 TOOL_LABELS = {
-    "open_access_scraper": "Open Access Search (arXiv · Semantic Scholar · Springer)",
-    "google_scraper":      "Google Scholar Search",
-    "web_scraper":         "Fallback Web Scraper",
-    "select_relevant_papers": "Ranking by Relevance",
-    "final_response": "Finalizing Results",
+    "open_access_scraper": "Open Access Search (arXiv \u00b7 Semantic Scholar \u00b7 Springer)",
+    "google_scraper": "Google Scholar Search",
+    "web_scraper": "Fallback Web Scraper",
 }
 
-AGENT_SYSTEM_PROMPT = """You are an elite research paper search agent. Your goal is to find high-quality research papers for the user.
 
-Available tools:
-- open_access_scraper: Search arXiv, Semantic Scholar, Springer (Highly recommended for academic papers).
-- google_scraper: Search Google Scholar for PDFs.
-- web_scraper: General purpose web search fallback.
-- select_relevant_papers: Ranks and scores the candidates you've found. ALWAYS call this after you have a list of papers.
-- final_response: Submit your final answer. You MUST use this tool to end the search.
+class PaperSelection(BaseModel):
+    """The most relevant papers chosen from the candidate list."""
 
-Workflow:
-1. Search: Call one or more scrapers to find candidates.
-2. Rank: Call select_relevant_papers with your list of candidates to get relevance scores.
-3. Finalize: Call final_response with the 'recommended' (top scored) paper and 'others' (the rest).
+    model_config = ConfigDict(extra="forbid")
 
-IMPORTANT:
-- If you find no papers after searching all sources, still call final_response with empty values.
-- Ensure 'recommended' is a single dictionary and 'others' is a list of dictionaries.
-"""
+    selected_indices: list[int] = Field(
+        description=(
+            f"One-based indices of up to {MAX_RESULTS} genuinely relevant papers from the "
+            "candidate list, ordered from most to least relevant. Return [] if none are relevant."
+        )
+    )
+
+
+SELECTION_SYSTEM_PROMPT = (
+    "You are an expert research paper recommender. You receive a user's research "
+    "query and a numbered list of candidate papers returned by search tools.\n\n"
+    f"Select only the genuinely relevant papers for the query (at most {MAX_RESULTS}).\n"
+    "Rules:\n"
+    f"- Return at most {MAX_RESULTS} candidate numbers.\n"
+    "- Order the numbers from most relevant to least relevant.\n"
+    "- Use only numbers from the candidate list.\n"
+    "- Exclude off-topic or weakly matched papers; do NOT pad with irrelevant results.\n"
+    "- Never invent a paper, title, URL, or candidate number.\n"
+    "- If fewer candidates (or none) are genuinely relevant, return only the relevant ones (or []).\n"
+    "- Return only JSON that matches the provided schema.\n"
+)
+
+
+def _collect_candidates(data) -> list[dict]:
+    if not isinstance(data, list):
+        return []
+
+    collected = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        pdf_link = str(item.get("pdf_link") or item.get("pdf") or "").strip()
+        if title and pdf_link:
+            collected.append({"title": title, "pdf_link": pdf_link})
+    return collected
+
+
+def _dedupe_candidates(candidates: list[dict]) -> list[dict]:
+    seen = set()
+    unique = []
+    for candidate in candidates:
+        key = (candidate["title"].lower(), candidate["pdf_link"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(candidate)
+    return unique
+
+
+async def _invoke_tool(fn, query: str):
+    return await asyncio.to_thread(fn.invoke, {"query": query})
+
+
+def _tool_outcome(result) -> tuple[bool, list, str]:
+    if isinstance(result, dict):
+        data = result.get("data")
+        if not isinstance(data, list):
+            data = []
+        success = result.get("status") == "success"
+        summary = (
+            f"Found {len(data)} papers"
+            if success
+            else str(result.get("message") or "No results")
+        )
+        return success, data, summary
+    return False, [], str(result)[:120]
+
+
+def _response_format(strict: bool) -> dict:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "PaperSelection",
+            "strict": strict,
+            "schema": PaperSelection.model_json_schema(),
+        },
+    }
+
+
+async def _run_selection(messages: list, strict: bool) -> PaperSelection:
+    structured_llm = get_search_llm().bind(
+        response_format=_response_format(strict)
+    )
+    response = await structured_llm.ainvoke(messages)
+    return PaperSelection.model_validate_json(response.content)
+
+
+async def _select_papers(
+    query: str,
+    candidates: list[dict],
+    *,
+    fallback_to_candidates: bool = True,
+) -> list[dict]:
+    if not candidates:
+        return []
+
+    candidate_lines = "\n".join(
+        f"{index}. {candidate['title']}"
+        for index, candidate in enumerate(candidates, start=1)
+    )
+    messages = [
+        SystemMessage(content=SELECTION_SYSTEM_PROMPT),
+        HumanMessage(
+            content=(
+                f"Research query: {query}\n\n"
+                f"Candidate papers:\n{candidate_lines}"
+            )
+        ),
+    ]
+
+    selection = None
+    for strict in (True, False):
+        try:
+            selection = await _run_selection(messages, strict)
+            break
+        except Exception as e:
+            logger.warning(
+                "Structured paper selection failed (strict=%s): %s", strict, e
+            )
+
+    if selection is None:
+        return candidates[:MAX_RESULTS] if fallback_to_candidates else []
+
+    chosen = []
+    seen = set()
+    for index in selection.selected_indices:
+        zero_based = index - 1
+        if 0 <= zero_based < len(candidates) and zero_based not in seen:
+            seen.add(zero_based)
+            chosen.append(candidates[zero_based])
+        if len(chosen) >= MAX_RESULTS:
+            break
+
+    if chosen:
+        return chosen
+    return candidates[:MAX_RESULTS] if fallback_to_candidates else []
+
+
+async def _run_scraper_step(name: str, fn, query: str, step: int) -> tuple[list[dict], dict]:
+    """Invoke a single search scraper tool and return (collected_candidates, tool_result_event)."""
+    try:
+        result = await _invoke_tool(fn, query)
+        success, data, summary = _tool_outcome(result)
+    except Exception as e:
+        success, data, summary = False, [], str(e)[:120]
+
+    return _collect_candidates(data), {
+        "type": "tool_result",
+        "tool": name,
+        "label": TOOL_LABELS[name],
+        "success": success,
+        "summary": summary,
+        "step": step,
+    }
 
 
 async def run_search_agent(query: str) -> AsyncGenerator[dict, None]:
-    llm = get_search_llm()
-    llm_with_tools = llm.bind_tools(TOOLS)
+    step = 1
+    yield {
+        "type": "thought",
+        "content": f"Searching open-access repositories first for: {query}",
+        "step": step,
+    }
 
-    messages = [
-        SystemMessage(content=AGENT_SYSTEM_PROMPT),
-        HumanMessage(content=f"Find the best research paper for: {query}"),
-    ]
+    # Step 1: Open Access first (arXiv, Semantic Scholar, Springer) — zero Google CSE cost
+    step += 1
+    yield {
+        "type": "tool_call",
+        "tool": "open_access_scraper",
+        "label": TOOL_LABELS["open_access_scraper"],
+        "step": step,
+    }
+    oa_candidates, oa_event = await _run_scraper_step(
+        "open_access_scraper", open_access_scraper, query, step
+    )
+    yield oa_event
 
-    all_candidates: list[dict] = []
+    all_candidates = _dedupe_candidates(oa_candidates)
 
-    for step in range(10):
-        try:
-            response: AIMessage = await llm_with_tools.ainvoke(messages)
-        except Exception as e:
-            # ROBUSTNESS: Groq often fails with 'tool_use_failed' but includes the data in the error!
-            err_str = str(e)
-            
-            # Try to find failed_generation in the error string
-            # It usually looks like: 'failed_generation': '{\n  "name": "final_response",\n  "arguments": {\n    "recommended": ...\n  }\n}'
-            # or it might just be the raw JSON of the tool arguments.
-            
-            import re
-            match = re.search(r"['\"]failed_generation['\"]\s*:\s*['\"](.*?)['\"](?=,\s*['\"]|$|})", err_str, re.DOTALL)
-            if match:
-                raw_json = match.group(1).replace('\\n', '\n').replace('\\"', '"').replace("\\'", "'")
-                try:
-                    # The failed_generation might be a stringified JSON of a tool call
-                    j_start = raw_json.find("{")
-                    j_end = raw_json.rfind("}") + 1
-                    if j_start >= 0 and j_end > j_start:
-                        parsed = json.loads(raw_json[j_start:j_end])
-                        
-                        # Case 1: It's a tool call object {"name": "...", "arguments": {...}}
-                        if isinstance(parsed, dict) and "arguments" in parsed:
-                            args = parsed["arguments"]
-                            if "recommended" in args:
-                                yield {
-                                    "type": "result",
-                                    "recommended": args.get("recommended", {}),
-                                    "others": args.get("others", []),
-                                }
-                                return
-                        
-                        # Case 2: It's just the arguments or the direct result object
-                        if isinstance(parsed, dict) and "recommended" in parsed:
-                            yield {
-                                "type": "result",
-                                "recommended": parsed.get("recommended", {}),
-                                "others": parsed.get("others", []),
-                            }
-                            return
-                except: pass
-
-            yield {"type": "error", "message": f"LLM Error: {str(e)[:200]}"}
+    # Step 2: Quality gate — evaluate open-access candidates before calling Google Scholar
+    if len(all_candidates) >= MIN_GOOD_OPEN_ACCESS:
+        step += 1
+        yield {
+            "type": "thought",
+            "content": (
+                f"Evaluating {len(all_candidates)} open-access candidates for relevance."
+            ),
+            "step": step,
+        }
+        oa_selected = await _select_papers(
+            query, all_candidates, fallback_to_candidates=False
+        )
+        if len(oa_selected) >= MIN_GOOD_OPEN_ACCESS:
+            step += 1
+            yield {
+                "type": "thought",
+                "content": (
+                    f"Found {len(oa_selected)} relevant open-access papers — "
+                    "skipping Google Scholar Search."
+                ),
+                "step": step,
+            }
+            yield {
+                "type": "result",
+                "recommended": oa_selected[0],
+                "others": oa_selected[1:MAX_RESULTS],
+            }
             return
 
-        # Stream thought if present
-        thought_text = str(response.content).strip() if response.content else ""
-        if thought_text:
-            yield {"type": "thought", "content": thought_text, "step": step + 1}
-            # If the model output JSON in thought text, try to parse as fallback
-            if "{" in thought_text and "}" in thought_text:
-                try:
-                    s, e = thought_text.find("{"), thought_text.rfind("}") + 1
-                    parsed = json.loads(thought_text[s:e])
-                    if "recommended" in parsed:
-                        yield {
-                            "type": "result",
-                            "recommended": parsed.get("recommended", {}),
-                            "others": parsed.get("others", []),
-                        }
-                        return
-                except: pass
+    # Step 3: Fallback to Google Scholar only when Open Access lacked enough good papers
+    step += 1
+    yield {
+        "type": "thought",
+        "content": (
+            "Open-access results were insufficient; querying Google Scholar."
+        ),
+        "step": step,
+    }
+    step += 1
+    yield {
+        "type": "tool_call",
+        "tool": "google_scraper",
+        "label": TOOL_LABELS["google_scraper"],
+        "step": step,
+    }
+    google_candidates, google_event = await _run_scraper_step(
+        "google_scraper", google_scraper, query, step
+    )
+    yield google_event
 
-        # Handle tool calls
-        if not response.tool_calls:
-            # If no tools but we have candidates, use fallback
-            if all_candidates:
-                sorted_c = sorted(all_candidates, key=lambda x: x.get("score", 0), reverse=True)
-                yield {
-                    "type": "result",
-                    "recommended": sorted_c[0] if sorted_c else {},
-                    "others": sorted_c[1:6],
-                }
-                return
-            
-            # If nothing at all, wait for next loop or error
-            if step > 5:
-                 yield {"type": "error", "message": "No results found after multiple attempts."}
-                 return
-            continue
+    all_candidates = _dedupe_candidates([*all_candidates, *google_candidates])
 
-        messages.append(response)
+    # Step 4: Fallback web scraper only if total candidates are still below MAX_RESULTS
+    if len(all_candidates) < MAX_RESULTS:
+        step += 1
+        yield {
+            "type": "tool_call",
+            "tool": "web_scraper",
+            "label": TOOL_LABELS["web_scraper"],
+            "step": step,
+        }
+        web_candidates, web_event = await _run_scraper_step(
+            "web_scraper", web_scraper, query, step
+        )
+        yield web_event
+        all_candidates = _dedupe_candidates([*all_candidates, *web_candidates])
 
-        for tool_call in response.tool_calls:
-            name = tool_call["name"]
-            args = tool_call["args"]
-            label = TOOL_LABELS.get(name, name)
+    if not all_candidates:
+        yield {"type": "error", "message": "No papers found from any source."}
+        return
 
-            if name == "final_response":
-                yield {
-                    "type": "result",
-                    "recommended": args.get("recommended", {}),
-                    "others": args.get("others", []),
-                }
-                return
+    step += 1
+    yield {
+        "type": "thought",
+        "content": (
+            f"Selecting the {min(MAX_RESULTS, len(all_candidates))} most relevant "
+            f"papers from {len(all_candidates)} candidates."
+        ),
+        "step": step,
+    }
 
-            yield {"type": "tool_call", "tool": name, "label": label, "step": step + 1}
+    selected = await _select_papers(query, all_candidates, fallback_to_candidates=True)
 
-            try:
-                fn = TOOL_MAP.get(name)
-                if fn is None: raise ValueError(f"Unknown tool: {name}")
-
-                result = fn.invoke(args)
-                result_str = json.dumps(result) if not isinstance(result, str) else result
-
-                # Collect papers from scrapers
-                if isinstance(result, dict) and result.get("status") == "success":
-                    for item in result.get("data", []):
-                        if isinstance(item, dict):
-                            all_candidates.append({
-                                "title": item.get("title", ""),
-                                "pdf_link": item.get("pdf_link", item.get("pdf", "")),
-                                "score": item.get("score", 0),
-                            })
-
-                # Human-friendly summary
-                if isinstance(result, dict):
-                    count = len(result.get("data", []))
-                    summary = f"Found {count} papers" if result.get("status") == "success" else result.get("message", "No results")
-                else:
-                    try:
-                        parsed_r = json.loads(result)
-                        count = len(parsed_r.get("data", []))
-                        summary = f"Ranked {count} candidates"
-                    except: summary = str(result)[:120]
-
-                yield {"type": "tool_result", "tool": name, "label": label, "success": True, "summary": summary}
-
-            except Exception as e:
-                result_str = json.dumps({"status": "error", "message": str(e), "data": []})
-                yield {"type": "tool_result", "tool": name, "label": label, "success": False, "summary": str(e)[:120]}
-
-            messages.append(ToolMessage(content=result_str, tool_call_id=tool_call["id"]))
-
-    yield {"type": "error", "message": "Max iterations reached."}
+    yield {
+        "type": "result",
+        "recommended": selected[0],
+        "others": selected[1:MAX_RESULTS],
+    }

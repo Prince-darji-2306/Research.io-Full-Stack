@@ -1,9 +1,8 @@
-import re
-import json
 import numpy as np
 from functools import lru_cache
 from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.tools import tool
 from core.config import settings
 from services.qdrant_service import similarity_search
 
@@ -11,6 +10,16 @@ from services.qdrant_service import similarity_search
 def expit(x):
     """Sigmoid function — converts logits to probability-like scores."""
     return 1 / (1 + np.exp(-x))
+
+
+def calibrate_rerank_scores(logits: np.ndarray, center: float = -5.0, temperature: float = 2.2) -> np.ndarray:
+    """
+    Calibrate raw MS MARCO CrossEncoder logits (typically in [-11.5, +11]) to [0, 1].
+    Unscaled sigmoid collapses logits < -5.3 (common for broad/non-factoid academic queries)
+    to ~0%, even for relevant chunks. Shifting and scaling preserves rank order while
+    keeping truly irrelevant chunks (~ -11) low and relevant chunks meaningful.
+    """
+    return expit((logits - center) / temperature)
 
 
 @lru_cache(maxsize=1)
@@ -23,58 +32,26 @@ def get_chat_llm() -> ChatGroq:
     )
 
 
+@tool
+def retrieve_paper_chunks() -> str:
+    """Retrieve relevant passages and context chunks from the currently loaded research paper."""
+    return ""
+
+
+@lru_cache(maxsize=1)
+def get_chat_llm_with_tools():
+    return get_chat_llm().bind_tools([retrieve_paper_chunks])
+
+
 @lru_cache(maxsize=1)
 def get_search_llm() -> ChatGroq:
     return ChatGroq(
         model=settings.SEARCH_MODEL,
         temperature=0.1,
         api_key=settings.GROQ_API_KEY,
+        reasoning_format="hidden",
     )
 
-
-@lru_cache(maxsize=1)
-def get_optimizer_llm() -> ChatGroq:
-    return ChatGroq(
-        model=settings.SEARCH_MODEL,
-        temperature=0.1,
-        api_key=settings.GROQ_API_KEY,
-    )
-
-
-OPTIMIZER_SYSTEM_PROMPT = (
-    "You are a retrieval query optimizer for a research paper Q&A system.\n\n"
-    "Your job is to decide whether to rewrite the user's query before it is sent "
-    "to a vector embedding search, or keep it as-is.\n\n"
-    "ONLY rewrite when you are confident the original query will produce poor "
-    "embedding matches — generic questions that lack specific terminology the "
-    "paper would use.\n\n"
-    "---\n\n"
-    "WHEN TO REWRITE:\n\n"
-    "Broad or vague queries where the user is asking for general understanding "
-    "and the query has no domain-specific terms. You feel that this query needs "
-    "rewriting.\n"
-    'Examples: "what is this paper about", "summarize", "what problem does this '
-    'solve", "explain the main idea", "what is the contribution"\n\n'
-    "Rewrite into a single query that targets the core of what would answer this:\n"
-    "- Use terms like \"proposed method\", \"problem motivation\", "
-    "\"key contribution\", \"approach overview\"\n"
-    "- The rewritten query should be dense enough that embeddings land on "
-    "abstract, introduction, or the core method section\n"
-    "- The goal is to retrieve sections that give a complete picture of the paper\n"
-    "---\n\n"
-    "WHEN TO KEEP AS-IS:\n\n"
-    "- Query already contains specific technical terms, method names, or "
-    "section-relevant language\n"
-    "- Query is about a specific result, experiment, comparison, or detail\n"
-    '- Query is short but highly specific (e.g., "attention mechanism", '
-    '"memory module", "benchmark results")\n\n'
-    "---\n\n"
-    "OUTPUT FORMAT (JSON only, no explanation):\n\n"
-    "{\n"
-    '  "action": "rewrite" | "keep",\n'
-    '  "query": "final query string"\n'
-    "}"
-)
 
 ANSWER_SYSTEM_PROMPT = (
     "You are a research paper assistant. Answer the user's question strictly "
@@ -89,31 +66,6 @@ ANSWER_SYSTEM_PROMPT = (
     "- Do not mention chunk numbers, retrieval, or any internal system details "
     "in your answer."
 )
-
-
-async def optimize_query(user_query: str) -> dict:
-    """
-    Sends the user query to the optimizer LLM and returns
-    {'action': 'rewrite'|'keep', 'query': '...'}.
-    Falls back to keeping the original query on any error.
-    """
-    llm = get_optimizer_llm()
-    messages = [
-        SystemMessage(content=OPTIMIZER_SYSTEM_PROMPT),
-        HumanMessage(content=f"User query: {user_query}"),
-    ]
-    try:
-        response = await llm.ainvoke(messages)
-        content = response.content.strip()
-        json_match = re.search(r"\{.*?\}", content, re.DOTALL)
-        if json_match:
-            parsed = json.loads(json_match.group(0))
-            action = parsed.get("action", "keep")
-            query = parsed.get("query", user_query)
-            return {"action": action, "query": query}
-    except Exception:
-        pass
-    return {"action": "keep", "query": user_query}
 
 
 async def get_context(query: str, pdf_id: str) -> tuple[str, list[dict]]:
@@ -141,13 +93,13 @@ async def get_context(query: str, pdf_id: str) -> tuple[str, list[dict]]:
         show_progress_bar=False,
     )
 
-    # 3. Apply expit (sigmoid) to get probability-like scores
-    prob_scores = expit(np.array([float(s) for s in scores]))
+    # 3. Calibrate raw CrossEncoder logits to probability-like [0, 1] scores
+    prob_scores = calibrate_rerank_scores(np.array([float(s) for s in scores]))
 
     # 4. Attach both scores to each chunk
     for i, chunk in enumerate(chunks):
         chunk["embed_score"] = float(chunk["score"])  # Original Qdrant cosine similarity
-        chunk["rerank_score"] = float(prob_scores[i])  # Reranker confidence via sigmoid
+        chunk["rerank_score"] = float(prob_scores[i])  # Calibrated reranker confidence
         chunk["score"] = float(prob_scores[i])  # Backward compatibility: score = rerank_score
 
     # 5. Sort descending by reranker score
@@ -162,10 +114,17 @@ async def get_context(query: str, pdf_id: str) -> tuple[str, list[dict]]:
 
 def build_chat_messages(
     query: str,
-    context: str,
     history: list[dict],
+    paper_title: str | None = None,
+    context: str | None = None,
 ) -> list:
-    msgs = [SystemMessage(content=settings.SYSTEM_PROMPT)]
+    system_prompt = settings.SYSTEM_PROMPT
+    if context is None:
+        system_prompt += settings.TOOL_USAGE_PROMPT
+    if paper_title:
+        system_prompt += f"\n\nCURRENTLY LOADED PAPER: {paper_title}"
+
+    msgs = [SystemMessage(content=system_prompt)]
 
     for m in history:
         if m["role"] == "user":
@@ -173,9 +132,10 @@ def build_chat_messages(
         else:
             msgs.append(AIMessage(content=m["content"]))
 
-    user_content = f"Context from paper:\n{context}\n\n"
-    user_content += f"Question: {query}"
-    msgs.append(HumanMessage(content=user_content))
+    if context is not None:
+        msgs.append(HumanMessage(content=f"Context from paper:\n{context}\n\nQuestion: {query}"))
+    else:
+        msgs.append(HumanMessage(content=query))
     return msgs
 
 

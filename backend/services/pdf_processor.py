@@ -18,6 +18,23 @@ def _split_text(documents, chunk_size: int = 500, chunk_overlap: int = 80) -> li
     return result
 
 
+def _build_chunk_dicts(paper_id: str, chunks: list) -> list[dict]:
+    """Convert LangChain document chunks into storage dicts with 1-indexed page numbers."""
+    return [
+        {
+            "id": i,
+            "text": c.page_content,
+            "metadata": {
+                "page_number": (c.metadata.get("page") or 0) + 1,
+                "page_index_base": 1,
+                "source": c.metadata.get("source", ""),
+                "chunk_id": f"{paper_id}_{i}",
+            },
+        }
+        for i, c in enumerate(chunks)
+    ]
+
+
 async def process_pdf_file_progress(
     paper_id: str,
     pdf_bytes: bytes,
@@ -48,18 +65,7 @@ async def process_pdf_file_progress(
             documents = loader.load()
             logger.info(f"[paper={paper_id}]  Loaded {len(documents)} page(s) from PDF.")
             chunks = _split_text(documents)
-            return [
-                {
-                    "id": i,
-                    "text": c.page_content,
-                    "metadata": {
-                        "page_number": c.metadata.get("page", 0),
-                        "source": c.metadata.get("source", ""),
-                        "chunk_id": f"{paper_id}_{i}",
-                    },
-                }
-                for i, c in enumerate(chunks)
-            ]
+            return _build_chunk_dicts(paper_id, chunks)
 
         # Run CPU-bound parsing in a background thread
         chunk_dicts = await asyncio.to_thread(_parse_pdf_sync)
@@ -121,18 +127,7 @@ async def process_pdf_file(
             documents = loader.load()
             logger.info(f"[paper={paper_id}] Loaded {len(documents)} page(s).")
             chunks = _split_text(documents)
-            return [
-                {
-                    "id": i,
-                    "text": c.page_content,
-                    "metadata": {
-                        "page_number": c.metadata.get("page", 0),
-                        "source": c.metadata.get("source", ""),
-                        "chunk_id": f"{paper_id}_{i}",
-                    },
-                }
-                for i, c in enumerate(chunks)
-            ]
+            return _build_chunk_dicts(paper_id, chunks)
 
         chunk_dicts = await asyncio.to_thread(_parse_pdf_sync)
         logger.info(f"[paper={paper_id}] Generated {len(chunk_dicts)} chunks.")

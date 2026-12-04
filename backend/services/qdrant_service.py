@@ -2,19 +2,26 @@ import asyncio
 import uuid
 import logging
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from functools import lru_cache
 from core.config import settings
 from services.embeddings import embed_texts, embed_query
 
 logger = logging.getLogger(__name__)
 
-VECTOR_SIZE = 768  # BAAI/bge-base-en-v1.5
+VECTOR_SIZE = 384  # BAAI/bge-small-en-v1.5
 GLOBAL_COLLECTION = "Research_pdfs"
+QDRANT_TIMEOUT_SECONDS = 60
+_collection_initialized = False
 
 
 @lru_cache(maxsize=1)
 def get_qdrant_client() -> AsyncQdrantClient:
-    return AsyncQdrantClient(url=settings.QDRANT_URL, api_key=settings.QDRANT_API_KEY)
+    return AsyncQdrantClient(
+        url=settings.QDRANT_URL,
+        api_key=settings.QDRANT_API_KEY,
+        timeout=QDRANT_TIMEOUT_SECONDS,
+    )
 
 
 async def init_qdrant():
@@ -52,11 +59,14 @@ async def init_qdrant():
     except Exception:
         pass
 
+    global _collection_initialized
+    _collection_initialized = True
     logger.info(f"Qdrant initialization complete for '{GLOBAL_COLLECTION}'.")
 
 
 async def ensure_global_collection():
-    await init_qdrant()
+    if not _collection_initialized:
+        await init_qdrant()
 
 
 def _build_points(pdf_id: str, batch_chunks: list[dict], embeddings: list[list[float]]) -> list[models.PointStruct]:
@@ -68,6 +78,7 @@ def _build_points(pdf_id: str, batch_chunks: list[dict], embeddings: list[list[f
                 "text": batch_chunks[i]["text"],
                 "pdf_id": pdf_id,
                 "page_number": batch_chunks[i]["metadata"]["page_number"],
+                "page_index_base": batch_chunks[i]["metadata"].get("page_index_base", 1),
                 "chunk_id": batch_chunks[i]["metadata"].get("chunk_id", i),
             },
         )
@@ -75,12 +86,36 @@ def _build_points(pdf_id: str, batch_chunks: list[dict], embeddings: list[list[f
     ]
 
 
+async def _upsert_with_retry(
+    client: AsyncQdrantClient,
+    points: list[models.PointStruct],
+    max_attempts: int = 3,
+) -> None:
+    """Upsert a batch of points with exponential backoff on transient Qdrant/network errors."""
+    for attempt in range(max_attempts):
+        try:
+            await client.upsert(collection_name=GLOBAL_COLLECTION, points=points)
+            return
+        except (ResponseHandlingException, UnexpectedResponse, TimeoutError, OSError) as exc:
+            if attempt == max_attempts - 1:
+                raise
+            delay = 1.0 * (2 ** attempt)
+            logger.warning(
+                "Qdrant upsert attempt %d/%d failed (%s). Retrying in %.1fs...",
+                attempt + 1,
+                max_attempts,
+                type(exc).__name__,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+
 async def store_chunks(pdf_id: str, chunks: list[dict]):
     """
     Store document chunks with OVERLAPPED PIPELINE:
     - Embed batch N -> build points -> start upsert batch N
     - While upsert batch N is in flight, embed batch N+1
-    - This minimizes latency by overlapping Qdrant I/O with HF API calls
+    - This minimizes latency by overlapping Qdrant I/O with local embedding calls
     """
     await ensure_global_collection()
     client = get_qdrant_client()
@@ -106,9 +141,7 @@ async def store_chunks(pdf_id: str, chunks: list[dict]):
         points = _build_points(pdf_id, batch, embeddings)
 
         # Start upsert for current batch (async I/O, non-blocking)
-        current_upsert = asyncio.create_task(
-            client.upsert(collection_name=GLOBAL_COLLECTION, points=points)
-        )
+        current_upsert = asyncio.create_task(_upsert_with_retry(client, points))
 
         # Wait for previous upsert — it was running while we embedded this batch
         if prev_upsert is not None:
@@ -146,7 +179,11 @@ async def similarity_search(pdf_id: str, query: str, top_k: int = 25) -> list[di
     return [
         {
             "text": r.payload.get("text", ""),
-            "page": r.payload.get("page_number", 0),
+            "page": (
+                r.payload.get("page_number", 1)
+                if r.payload.get("page_index_base") == 1
+                else r.payload.get("page_number", 0) + 1
+            ),
             "score": r.score,
         }
         for r in response.points
