@@ -5,9 +5,12 @@ import {
   Swords, Search, Trophy, Loader2, ArrowRight, CheckCircle2
 } from 'lucide-react'
 import { useAppStore } from '../store/appStore'
+import MarkdownContent from '../components/MarkdownContent'
 
 /* ── Round Label ────────────────────────────────────────────────── */
-function RoundBadge({ round, topic }) {
+function RoundBadge({ round, speaker, topic }) {
+  const isModRound = speaker === 'moderator'
+  const label = round === 0 ? 'Intro' : isModRound ? 'Verdict' : `Round ${round}`
   return (
     <div className="flex items-center justify-center gap-2 py-2">
       <hr className="flex-1 skeuo-divider" />
@@ -16,10 +19,10 @@ function RoundBadge({ round, topic }) {
         style={{
           background: 'var(--bg-skeuo)',
           boxShadow: 'inset 2px 2px 4px var(--shadow-dark), inset -2px -2px 4px var(--shadow-light)',
-          color: round === 0 || round === 7 ? '#7c3aed' : '#f5a623',
+          color: isModRound ? '#7c3aed' : '#f5a623',
         }}
       >
-        {round === 0 ? 'Intro' : round === 7 ? 'Verdict' : `Round ${round}`} — {topic}
+        {label} — {topic}
       </span>
       <hr className="flex-1 skeuo-divider" />
     </div>
@@ -27,27 +30,40 @@ function RoundBadge({ round, topic }) {
 }
 
 /* ── Debate Turn Bubble ──────────────────────────────────────────── */
+function cleanTurnContent(speaker, content) {
+  if (!content) return ''
+  if (speaker === 'moderator') {
+    return content.replace(/\n?\s*WINNER:\s*(paper_a|paper_b|draw)\s*$/i, '').trimEnd()
+  }
+  return content
+}
+
 function DebateTurn({ speaker, content, isStreaming }) {
   const isA = speaker === 'paper_a'
   const isMod = speaker === 'moderator'
+  const renderedContent = cleanTurnContent(speaker, content)
 
   if (isMod) {
     return (
-      <div className="px-4 py-3 rounded-2xl text-sm font-mono leading-relaxed text-ink/70 dark:text-cream/60 italic"
+      <div className="px-4 py-3 rounded-2xl text-sm leading-relaxed text-ink/80 dark:text-cream/75"
         style={{
           background: 'rgba(124,58,237,0.06)',
           boxShadow: 'inset 2px 2px 5px rgba(124,58,237,0.08)',
           borderLeft: '3px solid #7c3aed',
         }}
       >
-        <span className="text-[10px] font-bold text-violet-light uppercase tracking-widest block mb-1">
+        <span className="text-[10px] font-mono font-bold text-violet-light uppercase tracking-widest block mb-1.5">
           ⚖ Moderator
         </span>
-        {content}
-        {isStreaming && <span className="inline-block w-1.5 h-3.5 bg-violet-light ml-1 rounded-sm animate-pulse" style={{ verticalAlign: 'text-bottom' }} />}
+        <div className="prose prose-sm dark:prose-invert max-w-none text-ink/85 dark:text-cream/80">
+          <MarkdownContent content={renderedContent} />
+          {isStreaming && <span className="inline-block w-1.5 h-3.5 bg-violet-light ml-1 rounded-sm animate-pulse" style={{ verticalAlign: 'text-bottom' }} />}
+        </div>
       </div>
     )
   }
+
+  const label = isA ? 'Paper A' : 'Paper B'
 
   return (
     <div className={`flex ${isA ? 'justify-start' : 'justify-end'}`}>
@@ -58,15 +74,17 @@ function DebateTurn({ speaker, content, isStreaming }) {
           className="text-[10px] font-mono font-bold uppercase tracking-widest block mb-1.5"
           style={{ color: isA ? '#f5a623' : '#8b5cf6' }}
         >
-          {isA ? '📄 Paper A' : '📄 Paper B'}
+          {label}
         </span>
-        {content}
-        {isStreaming && (
-          <span
-            className="inline-block w-1.5 h-3.5 rounded-sm animate-pulse ml-1"
-            style={{ background: isA ? '#f5a623' : '#8b5cf6', verticalAlign: 'text-bottom' }}
-          />
-        )}
+        <div className="prose prose-sm dark:prose-invert max-w-none text-ink dark:text-cream">
+          <MarkdownContent content={renderedContent} />
+          {isStreaming && (
+            <span
+              className="inline-block w-1.5 h-3.5 rounded-sm animate-pulse ml-1"
+              style={{ background: isA ? '#f5a623' : '#8b5cf6', verticalAlign: 'text-bottom' }}
+            />
+          )}
+        </div>
       </div>
     </div>
   )
@@ -165,7 +183,7 @@ export default function Arena() {
             Paper vs Paper
           </h1>
           <p className="text-ink/50 dark:text-cream/40 text-sm font-medium max-w-sm mx-auto">
-            Select two research papers from the Search tab. AI agents will debate them across 6 structured rounds.
+            Select two research papers from the Search tab. AI agents will debate them across 3 structured rounds.
           </p>
         </motion.div>
 
@@ -377,7 +395,9 @@ export default function Arena() {
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.2 }}
                   >
-                    <RoundBadge round={turn.round} topic={turn.topic} />
+                    {(i === 0 || arenaTurns[i - 1].round !== turn.round) && (
+                      <RoundBadge round={turn.round} speaker={turn.speaker} topic={turn.topic} />
+                    )}
                     <div className="mt-2">
                       <DebateTurn
                         speaker={turn.speaker}

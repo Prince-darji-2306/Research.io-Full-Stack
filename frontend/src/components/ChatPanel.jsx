@@ -1,37 +1,11 @@
-import { useEffect, useRef, useState, useCallback, useMemo, memo } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Send, User, Bot, AlertCircle, BookOpen } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import rehypeKatex from 'rehype-katex'
+import MarkdownContent from './MarkdownContent'
 import { useAppStore } from '../store/appStore'
 import clsx from 'clsx'
 import { readSSE } from '../utils/sse'
 import { API_BASE_URL } from '../utils/api'
-
-// Stable plugin references to prevent pipeline re-initialization on re-renders
-const remarkPlugins = [remarkGfm, remarkMath]
-const rehypePlugins = [[rehypeKatex, { throwOnError: false }]]
-
-/**
- * Preprocesses LaTeX math delimiters in LLM output:
- * - Converts \[ ... \] to $$ ... $$ (display math)
- * - Converts \( ... \) to $ ... $ (inline math)
- * Preserves code blocks and inline code spans untouched.
- */
-function preprocessLaTeX(content) {
-  if (!content) return ''
-  const parts = content.split(/(```[\s\S]*?```|`[^`\n]*`)/g)
-  return parts
-    .map((part, index) => {
-      if (index % 2 === 1) return part // Inside code block or code span
-      return part
-        .replace(/\\\[([\s\S]*?)\\\]/g, (_, eq) => `\n$$\n${eq.trim()}\n$$\n`)
-        .replace(/\\\(([\s\S]*?)\\\)/g, (_, eq) => `$${eq.trim()}$`)
-    })
-    .join('')
-}
 
 /* ── Subtle Streaming Status (replaces Thinking) ────────────────────── */
 function StreamingStatus({ status }) {
@@ -45,25 +19,12 @@ function StreamingStatus({ status }) {
   )
 }
 
-/* ── Markdown + Math Renderer ───────────────────────────────────────── */
-const MemoizedMarkdown = memo(function MemoizedMarkdown({ content }) {
-  const processed = useMemo(() => preprocessLaTeX(content), [content])
-  return (
-    <ReactMarkdown
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
-    >
-      {processed}
-    </ReactMarkdown>
-  )
-})
-
 function MdContent({ content, statusText, isStreaming }) {
   const hasContent = content && content.trim().length > 0
   return (
     <div className="prose prose-sm dark:prose-invert max-w-none text-ink dark:text-cream">
       {!hasContent && isStreaming && <StreamingStatus status={statusText} />}
-      {hasContent && <MemoizedMarkdown content={content} />}
+      {hasContent && <MarkdownContent content={content} />}
       {hasContent && isStreaming && (
         <span className="inline-block w-1.5 h-4 bg-amber-brand ml-0.5 rounded-sm animate-pulse" style={{ verticalAlign: 'text-bottom' }} />
       )}

@@ -3,12 +3,14 @@ Papers router — upload, select, SSE stream, get meta, serve PDF.
 """
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, UploadFile, File, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from core.config import settings
 from core.database import get_pool
@@ -20,6 +22,7 @@ from services.cloudinary_service import upload_pdf_to_cloudinary
 from utils.file_utils import pdf_path, save_pdf
 
 router = APIRouter(prefix="/api/papers", tags=["papers"])
+logger = logging.getLogger(__name__)
 
 
 # ── Session (Conversation) ────────────────────────────────────────────────────
@@ -165,11 +168,54 @@ async def get_paper_meta(paper_id: str):
 
 @router.get("/{paper_id}/pdf")
 async def serve_pdf(paper_id: str):
+    cache_headers = {
+        "Content-Disposition": f"inline; filename={paper_id}.pdf",
+        "Cache-Control": "public, max-age=86400",
+    }
+
+    # 1. Fast path: serve from local static cache if present and non-empty
     p = pdf_path(paper_id)
-    if not p.exists():
+    try:
+        if p.exists() and p.is_file() and p.stat().st_size > 0:
+            p.touch()  # Refresh mtime for LRU pruning
+            logger.info(f"[PDF] Serving paper {paper_id} from local static cache.")
+            return FileResponse(
+                path=str(p),
+                media_type="application/pdf",
+                headers=cache_headers,
+            )
+    except OSError as exc:
+        logger.warning(f"[PDF] Failed reading local static file for {paper_id}: {exc}")
+
+    # 2. Fallback: load from Cloudinary storage_url in PostgreSQL
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        paper = await get_paper(conn, paper_id)
+
+    storage_url = paper.get("storage_url") if paper else None
+    if not storage_url:
+        logger.warning(f"[PDF] Paper {paper_id} not found in static cache or Cloudinary.")
         raise HTTPException(404, "PDF file not found")
-    return FileResponse(
-        path=str(p),
+
+    logger.info(f"[PDF] Loading paper {paper_id} from Cloudinary: {storage_url}")
+    try:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(storage_url)
+            resp.raise_for_status()
+            pdf_bytes = resp.content
+    except Exception as exc:
+        logger.error(f"[PDF] Failed loading paper {paper_id} from Cloudinary ({storage_url}): {exc}")
+        raise HTTPException(502, "Failed to retrieve PDF from cloud storage")
+
+    # Re-populate local static cache for subsequent requests
+    try:
+        save_pdf(paper_id, pdf_bytes)
+    except OSError as exc:
+        logger.warning(f"[PDF] Could not re-cache paper {paper_id} locally: {exc}")
+
+    logger.info(f"[PDF] Successfully served paper {paper_id} from Cloudinary ({len(pdf_bytes)} bytes).")
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"inline; filename={paper_id}.pdf"},
+        headers=cache_headers,
     )
