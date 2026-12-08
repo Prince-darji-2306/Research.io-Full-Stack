@@ -1,12 +1,17 @@
 /**
  * Shared Axios instance for all API calls.
- * Replaces inline axios.create() calls and per-request config duplication.
- *
- * API_BASE_URL is also exported for SSE fetch() calls that cannot use axios.
+ * Normalizes VITE_API_URL so both `https://space.hf.space` and
+ * `https://space.hf.space/api` resolve cleanly to `.../api`.
  */
 import axios from 'axios'
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL || '/api'
+function resolveApiBaseUrl() {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
+  if (!raw) return '/api'
+  return raw.endsWith('/api') ? raw : `${raw}/api`
+}
+
+export const API_BASE_URL = resolveApiBaseUrl()
 
 export const api = axios.create({
   baseURL: API_BASE_URL,

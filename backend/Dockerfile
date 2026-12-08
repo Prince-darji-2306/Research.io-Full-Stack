@@ -10,9 +10,6 @@
 FROM python:3.10.11-slim
 
 # ── System dependencies ───────────────────────────────────────────────────────
-# libgomp1  → required by sentence-transformers / scikit-learn (OpenMP)
-# libglib2-0 → required by some native libs inside sentence-transformers
-# git       → huggingface-hub may need it to clone model repos
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
         libglib2.0-0 \
@@ -23,16 +20,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user \
-    PATH=/home/user/.local/bin:$PATH
+    PATH=/home/user/.local/bin:$PATH \
+    HF_HOME=/home/user/.cache/huggingface
 
 # ── Working directory ─────────────────────────────────────────────────────────
 WORKDIR /home/user/app
 
-# ── Python dependencies ───────────────────────────────────────────────────────
-# Copy requirements first to leverage Docker layer cache
+# ── Python dependencies (CPU-only PyTorch avoids ~2GB CUDA download) ─────────
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir -r requirements.txt
+
+# ── Pre-download embedding & reranker models into image cache ────────────────
+RUN python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
+    SentenceTransformer('BAAI/bge-small-en-v1.5'); \
+    CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')"
 
 # ── Application source ────────────────────────────────────────────────────────
 COPY --chown=user . .
@@ -44,7 +47,4 @@ RUN mkdir -p static/images static/pdfs
 EXPOSE 7860
 
 # ── Start the FastAPI server ──────────────────────────────────────────────────
-# --host 0.0.0.0  → accept connections from outside the container
-# --port 7860     → HF Spaces mandatory port
-# --workers 1     → keep it single-worker (HF free tier is memory-constrained)
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860", "--workers", "1"]
